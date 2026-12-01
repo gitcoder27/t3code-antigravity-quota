@@ -125,6 +125,14 @@ class AgyQuotaTests(unittest.TestCase):
         self.assertIn("1.00/2", w_wk["label"])
         self.assertIn("+50% next", w_wk["label"])
 
+    def test_profile_email_formatting(self):
+        r1 = make_result(1, 0.9, "2026-12-01T09:00:00Z", 0.8, "2026-12-04T12:00:00Z")
+        r1["profile"]["email"] = "dev@example.com"
+        r2 = make_result(2, 0.9, "2026-12-01T09:00:00Z", 0.8, "2026-12-04T12:00:00Z")
+        resp = core.build_http_quota_response([r1, r2], include_all=False, now_ts=1796100000.0)
+        self.assertEqual(resp["accounts"][1]["label"], "Antigravity 1 (dev@example.com)")
+        self.assertEqual(resp["accounts"][2]["label"], "Antigravity 2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,8 +98,10 @@ aq 1 --credits     # Include AI credits (`agy -p /credits`)
 aq --all           # Include Claude/GPT buckets alongside Gemini
 aq --json          # Output T3 Code HttpQuotaResponse JSON
 aq status          # Show profile states, cache age, and server health
-aq login <slot>    # Interactive OAuth login for a profile slot
-aq logout <slot>   # Remove an isolated profile directory
+aq login <slot>           # Interactive OAuth login (auto-detects signed-in email)
+aq sync-emails            # Auto-detect signed-in emails via agy's statusLine hook (0 tokens)
+aq set-email <slot> <em.> # Manually set (or clear) the email shown in brackets
+aq logout <slot>          # Remove an isolated profile directory
 ```
 
 ## Configuration

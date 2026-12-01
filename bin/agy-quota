@@ -12,11 +12,13 @@ import argparse
 import concurrent.futures
 import json
 import os
+import pty
 import re
 import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -459,6 +461,12 @@ def _latest_checked_local(results: list[dict[str, Any]]) -> str | None:
     return latest.strftime("%I:%M %p %Z").lstrip("0")
 
 
+def format_profile_label(profile: dict[str, Any]) -> str:
+    label = str(profile.get("label") or profile.get("id") or "Antigravity").strip()
+    email = str(profile.get("email") or "").strip()
+    return f"{label} ({email})" if email else label
+
+
 def build_http_quota_response(
     results: list[dict[str, Any]],
     *,
@@ -505,7 +513,7 @@ def build_http_quota_response(
         if not windows:
             continue
         profile = item["profile"]
-        base_label = str(profile["label"])
+        base_label = format_profile_label(profile)
         label = (
             f"{base_label} (refreshed {refreshed_str})"
             if not pooled_buckets and refreshed_str
@@ -703,6 +711,117 @@ def find_profile(profiles: list[dict[str, Any]], selector: str) -> dict[str, Any
     return None
 
 
+def detect_profile_email(home_dir: str | None, timeout: float = 12.0) -> str | None:
+    """Detect the signed-in email via agy's documented --settings statusLine hook (0 tokens)."""
+    with tempfile.TemporaryDirectory() as td:
+        out_file = Path(td) / "status.json"
+        settings = json.dumps({"statusLine": {"type": "command", "command": f"cat > {out_file}"}})
+        env = build_agy_env(home_dir)
+        env["TERM"] = "xterm-256color"
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [AGY_BIN, "--settings", settings],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                close_fds=True,
+            )
+        except FileNotFoundError:
+            os.close(master)
+            os.close(slave)
+            return None
+        os.close(slave)
+        email: str | None = None
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.25)
+                if ready:
+                    try:
+                        os.read(master, 4096)
+                    except OSError:
+                        break
+                if out_file.exists() and out_file.stat().st_size > 0:
+                    try:
+                        data = json.loads(out_file.read_text())
+                        if isinstance(data.get("email"), str) and data["email"].strip():
+                            email = data["email"].strip()
+                            break
+                    except json.JSONDecodeError:
+                        pass
+                if proc.poll() is not None:
+                    break
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        return email
+
+
+def cmd_set_email(profiles: list[dict[str, Any]], selector: str, email: str) -> int:
+    profile = find_profile(profiles, selector)
+    if not profile:
+        print(f"Unknown profile '{selector}'. Check {PROFILES_FILE}.", file=sys.stderr)
+        return 1
+    data = load_config()
+    cleaned = email.strip()
+    for p in data.get("profiles", []):
+        if p.get("id") == profile["id"]:
+            if cleaned:
+                p["email"] = cleaned
+            else:
+                p.pop("email", None)
+    PROFILES_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    existing = load_cache()
+    if existing and isinstance(existing.get("results"), list):
+        for item in existing["results"]:
+            if item.get("profile", {}).get("id") == profile["id"]:
+                if cleaned:
+                    item["profile"]["email"] = cleaned
+                else:
+                    item["profile"].pop("email", None)
+        save_cache(existing["results"])
+    print(f"Updated [{profile['slot']}] -> {format_profile_label({**profile, 'email': cleaned})}")
+    return 0
+
+
+def cmd_sync_emails(profiles: list[dict[str, Any]]) -> int:
+    data = load_config()
+    existing = load_cache()
+    changed = False
+    for p in data.get("profiles", []):
+        if not has_profile_dir(p):
+            print(f"[{p['slot']}] {p['label']}: not signed in")
+            continue
+        email = detect_profile_email(p.get("home"))
+        if email:
+            p["email"] = email
+            changed = True
+            print(f"[{p['slot']}] {p['label']} -> {email}")
+            if existing and isinstance(existing.get("results"), list):
+                for item in existing["results"]:
+                    if item.get("profile", {}).get("id") == p["id"]:
+                        item["profile"]["email"] = email
+        else:
+            print(f"[{p['slot']}] {p['label']}: could not detect email")
+    if changed:
+        PROFILES_FILE.write_text(json.dumps(data, indent=2) + "\n")
+        if existing and isinstance(existing.get("results"), list):
+            save_cache(existing["results"])
+    return 0
+
+
 def cmd_login(profiles: list[dict[str, Any]], selector: str) -> int:
     profile = find_profile(profiles, selector)
     if not profile:
@@ -728,8 +847,16 @@ def cmd_login(profiles: list[dict[str, Any]], selector: str) -> int:
 
     print("\nVerifying profile & updating cache...")
     res = run_agy_usage(expanded)
+    detected_email = detect_profile_email(expanded)
+    if detected_email:
+        data = load_config()
+        for p in data.get("profiles", []):
+            if p.get("id") == profile["id"]:
+                p["email"] = detected_email
+        PROFILES_FILE.write_text(json.dumps(data, indent=2) + "\n")
+        profile = {**profile, "email": detected_email}
     res["profile"] = profile
-    print_result_table(profile["label"], res, profile["slot"])
+    print_result_table(format_profile_label(profile), res, profile["slot"])
 
     existing = load_cache()
     by_id: dict[str, dict[str, Any]] = {}
@@ -813,8 +940,15 @@ def cmd_status(profiles: list[dict[str, Any]]) -> int:
 def main(argv: list[str]) -> int:
     profiles = ensure_profiles_config()
 
-    if argv and argv[0] in ("login", "logout", "status", "refresh"):
+    if argv and argv[0] in ("login", "logout", "status", "refresh", "set-email", "sync-emails"):
         sub = argv[0]
+        if sub == "sync-emails":
+            return cmd_sync_emails(profiles)
+        if sub == "set-email":
+            if len(argv) < 2:
+                print("Usage: agy-quota set-email <slot> <email>  (omit email to clear)", file=sys.stderr)
+                return 1
+            return cmd_set_email(profiles, argv[1], argv[2] if len(argv) >= 3 else "")
         if sub == "login":
             if len(argv) < 2:
                 print("Usage: agy-quota login <slot>", file=sys.stderr)
@@ -835,7 +969,7 @@ def main(argv: list[str]) -> int:
             print_pooled_table(results)
             for item in results:
                 p = item["profile"]
-                print_result_table(p["label"], item, p["slot"])
+                print_result_table(format_profile_label(p), item, p["slot"])
             return 0
 
     parser = argparse.ArgumentParser(
@@ -879,7 +1013,7 @@ def main(argv: list[str]) -> int:
         if args.json:
             print(json.dumps(build_http_quota_response([res], include_all=include_all), indent=2))
             return 0 if res.get("ok") else 1
-        print_result_table(profile["label"], res, profile["slot"], include_all=include_all)
+        print_result_table(format_profile_label(profile), res, profile["slot"], include_all=include_all)
         if args.credits and res.get("ok"):
             print()
             subprocess.run([AGY_BIN, "-p", "/credits"], env=build_agy_env(profile.get("home")))
@@ -907,7 +1041,7 @@ def main(argv: list[str]) -> int:
         p = item["profile"]
         if item.get("ok"):
             any_ok = True
-        print_result_table(p["label"], item, p["slot"], include_all=include_all)
+        print_result_table(format_profile_label(p), item, p["slot"], include_all=include_all)
 
     if not any_ok:
         print("\nNo configured profiles are signed in yet. Sign in with:")
