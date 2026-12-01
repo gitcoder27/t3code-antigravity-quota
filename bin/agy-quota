@@ -441,6 +441,24 @@ def compute_pooled_buckets(
     return pooled
 
 
+def _latest_checked_local(results: list[dict[str, Any]]) -> str | None:
+    dts: list[datetime] = []
+    for item in results:
+        if not item.get("ok"):
+            continue
+        ts = item.get("checkedAt")
+        if not isinstance(ts, str) or not ts:
+            continue
+        try:
+            dts.append(datetime.fromisoformat(ts.replace("Z", "+00:00")))
+        except ValueError:
+            continue
+    if not dts:
+        return None
+    latest = max(dts).astimezone()
+    return latest.strftime("%I:%M %p %Z").lstrip("0")
+
+
 def build_http_quota_response(
     results: list[dict[str, Any]],
     *,
@@ -449,6 +467,7 @@ def build_http_quota_response(
 ) -> dict[str, Any]:
     accounts: list[dict[str, Any]] = []
     pooled_buckets = compute_pooled_buckets(results, include_all=include_all, now_ts=now_ts)
+    refreshed_str = _latest_checked_local(results)
     if pooled_buckets:
         count = max(b["count"] for b in pooled_buckets)
         pooled_windows: list[dict[str, Any]] = []
@@ -466,10 +485,15 @@ def build_http_quota_response(
             if b["resetsAt"] is not None:
                 win_entry["resetsAt"] = b["resetsAt"]
             pooled_windows.append(win_entry)
+        pooled_label = (
+            f"Pooled Total ({count} accounts · refreshed {refreshed_str})"
+            if refreshed_str
+            else f"Pooled Total ({count} accounts)"
+        )
         accounts.append(
             {
                 "id": "pooled-total",
-                "label": f"Pooled Total ({count} accounts)",
+                "label": pooled_label,
                 "windows": pooled_windows,
             }
         )
@@ -481,9 +505,15 @@ def build_http_quota_response(
         if not windows:
             continue
         profile = item["profile"]
+        base_label = str(profile["label"])
+        label = (
+            f"{base_label} (refreshed {refreshed_str})"
+            if not pooled_buckets and refreshed_str
+            else base_label
+        )
         account: dict[str, Any] = {
             "id": str(profile["id"]),
-            "label": str(profile["label"]),
+            "label": label,
             "windows": windows,
         }
         provider_instance_id = profile.get("providerInstanceId")

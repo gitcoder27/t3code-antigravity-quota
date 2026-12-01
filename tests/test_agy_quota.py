@@ -81,6 +81,7 @@ class AgyQuotaTests(unittest.TestCase):
         self.assertEqual(len(resp["accounts"]), 1)
         acct = resp["accounts"][0]
         self.assertEqual(acct["providerInstanceId"], "antigravity_1")
+        self.assertTrue(acct["label"].startswith("Antigravity 1 (refreshed "))
         ids = [w["id"] for w in acct["windows"]]
         self.assertEqual(ids, ["gemini-5h", "gemini-weekly"])
         self.assertEqual(acct["windows"][0]["kind"], "session")
@@ -106,7 +107,7 @@ class AgyQuotaTests(unittest.TestCase):
         pooled = resp["accounts"][0]
         self.assertEqual(pooled["id"], "pooled-total")
         self.assertNotIn("providerInstanceId", pooled)
-        self.assertEqual(pooled["label"], "Pooled Total (2 accounts)")
+        self.assertTrue(pooled["label"].startswith("Pooled Total (2 accounts · refreshed "))
 
         w_5h = pooled["windows"][0]
         # avg remaining = (1.0 + 0.7) / 2 = 0.85 -> 15% used
