@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlparse
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("AGY_QUOTA_PORT", "41789"))
 TTL_SECONDS = max(60, int(os.environ.get("AGY_QUOTA_TTL_SECONDS", "600")))
+PREFETCH_LEAD_SECONDS = min(30, max(10, TTL_SECONDS // 10))
 MANUAL_COOLDOWN_SECONDS = 30
 AUTH_TOKEN = os.environ.get("AGY_QUOTA_TOKEN", "").strip()
 
@@ -49,11 +50,29 @@ class QuotaStore:
         self._refreshing = False
         self._last_refresh_attempt = 0.0
         self._last_refresh_ok_at: float | None = None
+        self._last_request_at = 0.0
+        self._cache_mtime_ns: int | None = None
         self._results: list[dict[str, Any]] = []
         self._http_response: dict[str, Any] = {"version": 1, "accounts": []}
         self._load_initial_cache()
 
+    @staticmethod
+    def _cache_file_mtime_ns() -> int | None:
+        try:
+            return core.CACHE_FILE.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    @staticmethod
+    def _effective_cache_ts(cached: dict[str, Any], results: list[dict[str, Any]]) -> float | None:
+        checked_ts = core.results_checked_at_timestamp(results)
+        if checked_ts is not None:
+            return checked_ts
+        updated = cached.get("updatedAt")
+        return float(updated) if isinstance(updated, (int, float)) else None
+
     def _load_initial_cache(self) -> None:
+        mtime_ns = self._cache_file_mtime_ns()
         cached = core.load_cache()
         if not cached:
             return
@@ -61,24 +80,28 @@ class QuotaStore:
         if isinstance(results, list):
             self._results = results
             self._http_response = core.build_http_quota_response(results)
-            updated = cached.get("updatedAt")
-            if isinstance(updated, (int, float)):
-                self._last_refresh_ok_at = float(updated)
+            self._cache_mtime_ns = mtime_ns
+            self._last_refresh_ok_at = self._effective_cache_ts(cached, results)
 
     def _reload_cache_if_newer_on_disk(self) -> None:
+        mtime_ns = self._cache_file_mtime_ns()
+        if mtime_ns is None:
+            return
+        with self._lock:
+            if self._cache_mtime_ns is not None and mtime_ns == self._cache_mtime_ns:
+                return
         cached = core.load_cache()
         if not cached:
             return
-        disk_ts = cached.get("updatedAt")
-        if not isinstance(disk_ts, (int, float)):
+        results = cached.get("results")
+        if not isinstance(results, list):
             return
+        effective_ts = self._effective_cache_ts(cached, results)
         with self._lock:
-            if self._last_refresh_ok_at is None or float(disk_ts) > self._last_refresh_ok_at:
-                results = cached.get("results")
-                if isinstance(results, list):
-                    self._results = results
-                    self._http_response = core.build_http_quota_response(results)
-                    self._last_refresh_ok_at = float(disk_ts)
+            self._results = results
+            self._http_response = core.build_http_quota_response(results)
+            self._cache_mtime_ns = mtime_ns
+            self._last_refresh_ok_at = effective_ts
 
     def _merge_with_last_good(
         self,
@@ -118,13 +141,15 @@ class QuotaStore:
     def _run_refresh(self) -> None:
         try:
             profiles = core.ensure_profiles_config()
-            fresh = core.query_profiles(profiles, skip_uninitialized=True, max_workers=2)
+            fresh = core.query_profiles(profiles, skip_uninitialized=True, max_workers=4)
             with self._lock:
                 merged = self._merge_with_last_good(self._results, fresh)
                 self._results = merged
                 self._http_response = core.build_http_quota_response(merged)
-                self._last_refresh_ok_at = time.time()
+                self._last_refresh_ok_at = core.results_checked_at_timestamp(merged) or time.time()
             core.save_cache(merged)
+            with self._lock:
+                self._cache_mtime_ns = self._cache_file_mtime_ns()
         except Exception as exc:
             print(f"[agy-quota-server] refresh failed: {exc}", file=sys.stderr, flush=True)
         finally:
@@ -133,14 +158,34 @@ class QuotaStore:
 
     def get_http_response(self) -> dict[str, Any]:
         self._reload_cache_if_newer_on_disk()
+        now = time.time()
         with self._lock:
-            age = None if self._last_refresh_ok_at is None else (time.time() - self._last_refresh_ok_at)
+            self._last_request_at = now
+            age = None if self._last_refresh_ok_at is None else (now - self._last_refresh_ok_at)
             payload = self._http_response
         if age is None or age >= TTL_SECONDS:
             profiles = core.ensure_profiles_config()
             if any(core.has_profile_dir(p) for p in profiles):
                 self.trigger_refresh(force=False)
         return payload
+
+    def maybe_prefetch(self, now: float | None = None) -> bool:
+        self._reload_cache_if_newer_on_disk()
+        now_ts = time.time() if now is None else now
+        with self._lock:
+            if self._refreshing or self._last_refresh_ok_at is None:
+                return False
+            # Pre-refresh just ahead of TTL only when a client has read /usage since the last refresh.
+            if self._last_request_at < self._last_refresh_ok_at:
+                return False
+            if (now_ts - self._last_request_at) > TTL_SECONDS:
+                return False
+            if (now_ts - self._last_refresh_ok_at) < max(1, TTL_SECONDS - PREFETCH_LEAD_SECONDS):
+                return False
+        profiles = core.ensure_profiles_config()
+        if not any(core.has_profile_dir(p) for p in profiles):
+            return False
+        return self.trigger_refresh(force=False)
 
     def get_health(self) -> dict[str, Any]:
         self._reload_cache_if_newer_on_disk()
@@ -230,8 +275,20 @@ class QuotaHandler(BaseHTTPRequestHandler):
 def main() -> int:
     core.ensure_profiles_config()
     server = ThreadingHTTPServer((HOST, PORT), QuotaHandler)
+    stop_event = threading.Event()
+
+    def _prefetch_loop() -> None:
+        while not stop_event.wait(10.0):
+            try:
+                store.maybe_prefetch()
+            except Exception as exc:
+                print(f"[agy-quota-server] prefetch check failed: {exc}", file=sys.stderr, flush=True)
+
+    prefetch_thread = threading.Thread(target=_prefetch_loop, daemon=True)
+    prefetch_thread.start()
 
     def _shutdown(_signum: int, _frame: Any) -> None:
+        stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
@@ -244,6 +301,7 @@ def main() -> int:
     try:
         server.serve_forever()
     finally:
+        stop_event.set()
         server.server_close()
     return 0
 

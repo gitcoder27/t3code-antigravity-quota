@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -15,7 +17,17 @@ def load_core():
     return mod
 
 
+def load_server():
+    loader = importlib.machinery.SourceFileLoader("agy_quota_server", str(ROOT / "bin" / "agy-quota-server"))
+    spec = importlib.util.spec_from_loader("agy_quota_server", loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 core = load_core()
+server = load_server()
 
 
 def make_result(slot: int, g_5h: float, g_5h_reset: str, g_wk: float, g_wk_reset: str, tp_wk: float = 1.0):
@@ -132,6 +144,60 @@ class AgyQuotaTests(unittest.TestCase):
         resp = core.build_http_quota_response([r1, r2], include_all=False, now_ts=1796100000.0)
         self.assertEqual(resp["accounts"][1]["label"], "Antigravity 1 (dev@example.com)")
         self.assertEqual(resp["accounts"][2]["label"], "Antigravity 2")
+
+    def test_save_cache_uses_checked_at_timestamp(self):
+        r1 = make_result(1, 0.9, "2026-12-01T09:00:00Z", 0.8, "2026-12-04T12:00:00Z")
+        r1["checkedAt"] = "2026-12-01T05:00:00Z"
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            cache_file = cache_dir / "cache.json"
+            with mock.patch.object(core, "CACHE_DIR", cache_dir), mock.patch.object(core, "CACHE_FILE", cache_file):
+                payload = core.save_cache([r1])
+                self.assertEqual(payload["updatedAtIso"], "2026-12-01T05:00:00Z")
+                self.assertEqual(payload["updatedAt"], core.results_checked_at_timestamp([r1]))
+
+    def test_server_reloads_metadata_without_resetting_ttl_and_prefetches_when_active(self):
+        r1 = make_result(1, 0.9, "2026-12-01T09:00:00Z", 0.8, "2026-12-04T12:00:00Z")
+        r1["checkedAt"] = "2026-12-01T05:00:00Z"
+        checked_ts = core.results_checked_at_timestamp([r1])
+        assert checked_ts is not None
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            cache_file = cache_dir / "cache.json"
+            with (
+                mock.patch.object(server.core, "CACHE_DIR", cache_dir),
+                mock.patch.object(server.core, "CACHE_FILE", cache_file),
+                mock.patch.object(server.core, "ensure_profiles_config", return_value=[r1["profile"]]),
+                mock.patch.object(server.core, "has_profile_dir", return_value=True),
+            ):
+                server.core.save_cache([r1])
+                store = server.QuotaStore()
+                self.assertEqual(store._last_refresh_ok_at, checked_ts)
+
+                # Metadata-only save (e.g. set-email) updates labels without advancing cache timestamp.
+                r1_email = dict(r1)
+                r1_email["profile"] = {**r1["profile"], "email": "dev@example.com"}
+                server.core.save_cache([r1_email])
+                # Force distinct mtime_ns even on coarse filesystems.
+                stat = cache_file.stat()
+                os_utime_ns = (stat.st_atime_ns, stat.st_mtime_ns + 1_000_000)
+                import os
+
+                os.utime(cache_file, ns=os_utime_ns)
+                store._reload_cache_if_newer_on_disk()
+                self.assertEqual(store._last_refresh_ok_at, checked_ts)
+                self.assertIn("dev@example.com", store._http_response["accounts"][0]["label"])
+
+                # Idle server (no client read /usage) does not prefetch.
+                with mock.patch.object(store, "trigger_refresh", return_value=True) as trig:
+                    self.assertFalse(store.maybe_prefetch(now=checked_ts + server.TTL_SECONDS - 10))
+                    trig.assert_not_called()
+
+                    # Once a client reads /usage, prefetch fires ahead of TTL.
+                    store._last_request_at = checked_ts + 300
+                    self.assertFalse(store.maybe_prefetch(now=checked_ts + 300))
+                    self.assertTrue(store.maybe_prefetch(now=checked_ts + server.TTL_SECONDS - 10))
+                    trig.assert_called_once_with(force=False)
 
 
 if __name__ == "__main__":

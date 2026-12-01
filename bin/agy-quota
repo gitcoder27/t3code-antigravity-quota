@@ -555,11 +555,35 @@ def query_profiles(
         return list(pool.map(_one, profiles))
 
 
-def save_cache(results: list[dict[str, Any]]) -> dict[str, Any]:
+def results_checked_at_timestamp(results: list[dict[str, Any]]) -> float | None:
+    timestamps: list[float] = []
+    for item in results:
+        if not item.get("ok"):
+            continue
+        ts = item.get("checkedAt")
+        if not isinstance(ts, str) or not ts:
+            continue
+        try:
+            timestamps.append(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            continue
+    return max(timestamps) if timestamps else None
+
+
+def save_cache(
+    results: list[dict[str, Any]],
+    *,
+    updated_at: float | None = None,
+) -> dict[str, Any]:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ts = (
+        float(updated_at)
+        if updated_at is not None
+        else (results_checked_at_timestamp(results) or time.time())
+    )
     payload = {
-        "updatedAt": time.time(),
-        "updatedAtIso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updatedAt": ts,
+        "updatedAtIso": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "results": results,
         "httpResponse": build_http_quota_response(results),
     }
@@ -963,9 +987,8 @@ def main(argv: list[str]) -> int:
             return cmd_status(profiles)
         if sub == "refresh":
             print("Refreshing all signed-in profiles...")
-            results = query_profiles(profiles, skip_uninitialized=True)
+            results = query_profiles(profiles, skip_uninitialized=True, max_workers=4)
             save_cache(results)
-            notify_server_refresh(force=True)
             print_pooled_table(results)
             for item in results:
                 p = item["profile"]
@@ -1020,15 +1043,25 @@ def main(argv: list[str]) -> int:
         return 0 if res.get("ok") else 1
 
     cache = None if args.fresh else load_cache()
+    cached_results = cache.get("results") if cache else None
+    cache_ts = (
+        results_checked_at_timestamp(cached_results)
+        if isinstance(cached_results, list)
+        else None
+    )
+    if cache_ts is None and cache is not None:
+        raw_ts = cache.get("updatedAt")
+        if isinstance(raw_ts, (int, float)):
+            cache_ts = float(raw_ts)
     use_cache = (
-        cache is not None
-        and (time.time() - float(cache.get("updatedAt", 0))) < DEFAULT_TTL_SECONDS
-        and isinstance(cache.get("results"), list)
+        cache_ts is not None
+        and (time.time() - cache_ts) < DEFAULT_TTL_SECONDS
+        and isinstance(cached_results, list)
     )
     if use_cache:
-        results = cache["results"]
+        results = cached_results
     else:
-        results = query_profiles(profiles, skip_uninitialized=True)
+        results = query_profiles(profiles, skip_uninitialized=True, max_workers=4)
         save_cache(results)
 
     if args.json:
