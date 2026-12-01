@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Cached, lazy-refresh localhost HTTP quota source for T3 Code (Antigravity).
+
+Serves T3 Code's `HttpQuotaResponse` (version 1) on 127.0.0.1:41789 by running
+the unmodified `agy -p /usage --output-format json` command on a conservative
+cache TTL (default 10 minutes). Zero idle background polling.
+"""
+
+from __future__ import annotations
+
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("AGY_QUOTA_PORT", "41789"))
+TTL_SECONDS = max(60, int(os.environ.get("AGY_QUOTA_TTL_SECONDS", "600")))
+MANUAL_COOLDOWN_SECONDS = 30
+AUTH_TOKEN = os.environ.get("AGY_QUOTA_TOKEN", "").strip()
+
+
+def _load_core():
+    core_path = Path(__file__).resolve().parent / "agy-quota"
+    loader = importlib.machinery.SourceFileLoader("agy_quota_core", str(core_path))
+    spec = importlib.util.spec_from_loader("agy_quota_core", loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+core = _load_core()
+
+
+class QuotaStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._refreshing = False
+        self._last_refresh_attempt = 0.0
+        self._last_refresh_ok_at: float | None = None
+        self._results: list[dict[str, Any]] = []
+        self._http_response: dict[str, Any] = {"version": 1, "accounts": []}
+        self._load_initial_cache()
+
+    def _load_initial_cache(self) -> None:
+        cached = core.load_cache()
+        if not cached:
+            return
+        results = cached.get("results")
+        if isinstance(results, list):
+            self._results = results
+            self._http_response = core.build_http_quota_response(results)
+            updated = cached.get("updatedAt")
+            if isinstance(updated, (int, float)):
+                self._last_refresh_ok_at = float(updated)
+
+    def _reload_cache_if_newer_on_disk(self) -> None:
+        cached = core.load_cache()
+        if not cached:
+            return
+        disk_ts = cached.get("updatedAt")
+        if not isinstance(disk_ts, (int, float)):
+            return
+        with self._lock:
+            if self._last_refresh_ok_at is None or float(disk_ts) > self._last_refresh_ok_at:
+                results = cached.get("results")
+                if isinstance(results, list):
+                    self._results = results
+                    self._http_response = core.build_http_quota_response(results)
+                    self._last_refresh_ok_at = float(disk_ts)
+
+    def _merge_with_last_good(
+        self,
+        previous: list[dict[str, Any]],
+        fresh: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        prev_by_id = {
+            item.get("profile", {}).get("id"): item
+            for item in previous
+            if item.get("ok") and item.get("profile", {}).get("id")
+        }
+        merged: list[dict[str, Any]] = []
+        for item in fresh:
+            pid = item.get("profile", {}).get("id")
+            if not item.get("ok") and item.get("error") != "unauthenticated" and pid in prev_by_id:
+                kept = dict(prev_by_id[pid])
+                kept["staleError"] = item.get("message", item.get("error"))
+                merged.append(kept)
+            else:
+                merged.append(item)
+        return merged
+
+    def trigger_refresh(self, *, force: bool = False) -> bool:
+        now = time.time()
+        with self._lock:
+            if self._refreshing:
+                return False
+            if not force and (now - self._last_refresh_attempt) < MANUAL_COOLDOWN_SECONDS:
+                return False
+            self._refreshing = True
+            self._last_refresh_attempt = now
+
+        thread = threading.Thread(target=self._run_refresh, daemon=True)
+        thread.start()
+        return True
+
+    def _run_refresh(self) -> None:
+        try:
+            profiles = core.ensure_profiles_config()
+            fresh = core.query_profiles(profiles, skip_uninitialized=True, max_workers=2)
+            with self._lock:
+                merged = self._merge_with_last_good(self._results, fresh)
+                self._results = merged
+                self._http_response = core.build_http_quota_response(merged)
+                self._last_refresh_ok_at = time.time()
+            core.save_cache(merged)
+        except Exception as exc:
+            print(f"[agy-quota-server] refresh failed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get_http_response(self) -> dict[str, Any]:
+        self._reload_cache_if_newer_on_disk()
+        with self._lock:
+            age = None if self._last_refresh_ok_at is None else (time.time() - self._last_refresh_ok_at)
+            payload = self._http_response
+        if age is None or age >= TTL_SECONDS:
+            profiles = core.ensure_profiles_config()
+            if any(core.has_profile_dir(p) for p in profiles):
+                self.trigger_refresh(force=False)
+        return payload
+
+    def get_health(self) -> dict[str, Any]:
+        self._reload_cache_if_newer_on_disk()
+        with self._lock:
+            now = time.time()
+            age = None if self._last_refresh_ok_at is None else round(now - self._last_refresh_ok_at, 1)
+            profiles_summary = [
+                {
+                    "slot": item.get("profile", {}).get("slot"),
+                    "id": item.get("profile", {}).get("id"),
+                    "label": item.get("profile", {}).get("label"),
+                    "providerInstanceId": item.get("profile", {}).get("providerInstanceId"),
+                    "ok": bool(item.get("ok")),
+                    "checkedAt": item.get("checkedAt"),
+                    **(
+                        {"error": item.get("error"), "message": item.get("message")}
+                        if not item.get("ok")
+                        else {}
+                    ),
+                    **({"staleError": item.get("staleError")} if item.get("staleError") else {}),
+                }
+                for item in self._results
+            ]
+            return {
+                "ok": True,
+                "now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "refreshing": self._refreshing,
+                "cacheAgeSeconds": age,
+                "ttlSeconds": TTL_SECONDS,
+                "accountCount": sum(
+                    1 for a in self._http_response.get("accounts", []) if a.get("id") != "pooled-total"
+                ),
+                "profiles": profiles_summary,
+            }
+
+
+store = QuotaStore()
+
+
+class QuotaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _authorized(self) -> bool:
+        if not AUTH_TOKEN:
+            return True
+        header = self.headers.get("Authorization", "")
+        expected = f"Bearer {AUTH_TOKEN}"
+        return hmac.compare_digest(header, expected)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._send_json(200, store.get_health())
+            return
+        if not self._authorized():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+        if parsed.path in ("/", "/usage", "/quotas"):
+            self._send_json(200, store.get_http_response())
+            return
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if not self._authorized():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+        if parsed.path == "/refresh":
+            qs = parse_qs(parsed.query)
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            started = store.trigger_refresh(force=force)
+            self._send_json(202, {"started": started})
+            return
+        self._send_json(404, {"error": "Not found"})
+
+
+def main() -> int:
+    core.ensure_profiles_config()
+    server = ThreadingHTTPServer((HOST, PORT), QuotaHandler)
+
+    def _shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    print(
+        f"[agy-quota-server] listening on http://{HOST}:{PORT}/usage (lazy refresh, ttl={TTL_SECONDS}s)",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

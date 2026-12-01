@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agy-quota.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/agy-quota-server</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGY_QUOTA_PORT</key>
+    <string>41789</string>
+    <key>AGY_QUOTA_TTL_SECONDS</key>
+    <string>600</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.cache/agy-quota/server.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.cache/agy-quota/server.err.log</string>
+</dict>
+</plist>

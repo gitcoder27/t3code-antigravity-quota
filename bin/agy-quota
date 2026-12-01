@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""Antigravity quota CLI & core library for T3 Code HTTP quota sources.
+
+Runs the unmodified official `agy -p /usage --output-format json` command
+(0 tokens consumed). Never reads, extracts, or handles OAuth tokens outside
+the official `agy` binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+CONFIG_DIR = Path(os.environ.get("AGY_QUOTA_CONFIG_DIR", str(Path.home() / ".config" / "agy-quota")))
+CACHE_DIR = Path(os.environ.get("AGY_QUOTA_CACHE_DIR", str(Path.home() / ".cache" / "agy-quota")))
+PROFILES_FILE = CONFIG_DIR / "profiles.json"
+CACHE_FILE = CACHE_DIR / "cache.json"
+DEFAULT_PROFILES_ROOT = Path(
+    os.environ.get("AGY_QUOTA_PROFILES_DIR", str(Path.home() / ".agy-quota-profiles"))
+)
+DEFAULT_SERVER_URL = os.environ.get("AGY_QUOTA_SERVER_URL", "http://127.0.0.1:41789")
+DEFAULT_TTL_SECONDS = max(60, int(os.environ.get("AGY_QUOTA_TTL_SECONDS", "600")))
+DEFAULT_MODELS_FILTER = os.environ.get("AGY_QUOTA_MODELS", "gemini").strip().lower()
+AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+
+STRIP_ENV_VARS = (
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+)
+
+# Default single-account config uses your existing standalone `agy` CLI login (`home: null`).
+# Add isolated profile entries (with distinct `home` paths) for multi-account setups.
+DEFAULT_CONFIG: dict[str, Any] = {
+    "models": "gemini",  # "gemini" or "all"
+    "profiles": [
+        {
+            "slot": 1,
+            "id": "antigravity",
+            "label": "Antigravity",
+            "providerInstanceId": "antigravity",
+            "home": None,
+        }
+    ],
+}
+
+
+def load_config() -> dict[str, Any]:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not PROFILES_FILE.exists():
+        PROFILES_FILE.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
+        try:
+            PROFILES_FILE.chmod(0o600)
+        except OSError:
+            pass
+    data = json.loads(PROFILES_FILE.read_text())
+    if "profiles" not in data or not isinstance(data["profiles"], list):
+        data["profiles"] = DEFAULT_CONFIG["profiles"]
+    data.setdefault("models", DEFAULT_MODELS_FILTER)
+    return data
+
+
+def ensure_profiles_config() -> list[dict[str, Any]]:
+    return load_config()["profiles"]
+
+
+def include_all_models_default() -> bool:
+    env_override = os.environ.get("AGY_QUOTA_MODELS", "").strip().lower()
+    if env_override in ("all", "gemini"):
+        return env_override == "all"
+    return str(load_config().get("models", "gemini")).strip().lower() == "all"
+
+
+def expand_profile_home(home: str | None) -> str | None:
+    if home is None:
+        return None
+    s = str(home).strip()
+    if not s:
+        return None
+    return str(Path(s).expanduser())
+
+
+def build_agy_env(home_dir: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in STRIP_ENV_VARS:
+        env.pop(key, None)
+    expanded = expand_profile_home(home_dir)
+    if expanded is not None:
+        env["HOME"] = expanded
+        # Force per-HOME file storage so isolated profiles do not collide on a shared OS keyring.
+        env.setdefault("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
+def has_profile_dir(profile: dict[str, Any]) -> bool:
+    expanded = expand_profile_home(profile.get("home"))
+    if expanded is None:
+        # Uses the user's default standalone `agy` CLI login.
+        return True
+    gemini = Path(expanded) / ".gemini"
+    if not gemini.exists():
+        return False
+    try:
+        return any(gemini.iterdir())
+    except OSError:
+        return False
+
+
+def _extract_json_line(text: str) -> dict[str, Any] | None:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def run_agy_usage(home_dir: str | None, timeout_seconds: int = 35) -> dict[str, Any]:
+    """Run `agy -p /usage --output-format json`, aborting immediately if auth is required."""
+    env = build_agy_env(home_dir)
+    expanded = expand_profile_home(home_dir)
+    if expanded is not None:
+        Path(expanded).mkdir(parents=True, exist_ok=True)
+
+    try:
+        proc = subprocess.Popen(
+            [AGY_BIN, "-p", "/usage", "--output-format", "json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
+    except FileNotFoundError:
+        return {
+            "ok": False,
+            "error": "missing_cli",
+            "message": f"Antigravity CLI not found at {AGY_BIN}",
+        }
+
+    assert proc.stdout is not None and proc.stderr is not None
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    auth_required = False
+    deadline = time.monotonic() + timeout_seconds
+    fds = [proc.stdout, proc.stderr]
+
+    try:
+        while fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                return {
+                    "ok": False,
+                    "error": "timeout",
+                    "message": f"Timed out after {timeout_seconds}s",
+                }
+
+            ready, _, _ = select.select(fds, [], [], min(0.5, remaining))
+            for stream in ready:
+                chunk = stream.readline()
+                if chunk == "":
+                    fds.remove(stream)
+                    continue
+                if stream is proc.stdout:
+                    stdout_chunks.append(chunk)
+                else:
+                    stderr_chunks.append(chunk)
+                if "Authentication required" in chunk or "visit the URL to log in" in chunk:
+                    auth_required = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    return {
+                        "ok": False,
+                        "error": "unauthenticated",
+                        "message": "Not signed in",
+                    }
+
+        proc.wait(timeout=5)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    stdout_text = "".join(stdout_chunks)
+    stderr_text = "".join(stderr_chunks)
+    if auth_required or "Authentication required" in stdout_text or "Authentication required" in stderr_text:
+        return {"ok": False, "error": "unauthenticated", "message": "Not signed in"}
+
+    payload = _extract_json_line(stdout_text)
+    if not payload:
+        detail = (stderr_text or stdout_text).strip().splitlines()[-1:] or ["Empty output"]
+        return {"ok": False, "error": "parse_failed", "message": detail[0][:200]}
+
+    if payload.get("status") != "SUCCESS":
+        err = str(payload.get("error") or payload.get("status") or "Unknown error")
+        if "authentication" in err.lower():
+            return {"ok": False, "error": "unauthenticated", "message": "Not signed in"}
+        return {"ok": False, "error": "cli_error", "message": err[:200]}
+
+    groups = payload.get("command", {}).get("data", {}).get("groups", [])
+    return {
+        "ok": True,
+        "checkedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "groups": groups,
+    }
+
+
+def _short_group_name(name: str) -> str:
+    low = name.lower()
+    if "gemini" in low:
+        return "Gemini"
+    if "claude" in low or "gpt" in low or "3p" in low:
+        return "Claude / GPT"
+    return name.strip() or "Models"
+
+
+def _window_kind(window_str: str) -> str:
+    low = window_str.lower().strip()
+    if low in ("5h", "session"):
+        return "session"
+    if low == "weekly":
+        return "weekly"
+    if low == "monthly":
+        return "monthly"
+    return "other"
+
+
+def _window_suffix(window_str: str, fallback: str) -> str:
+    low = window_str.lower().strip()
+    if low == "5h":
+        return "5h"
+    if low == "weekly":
+        return "Weekly"
+    if low == "monthly":
+        return "Monthly"
+    return fallback.strip() or window_str.strip() or "Limit"
+
+
+def _valid_reset_iso(ts: Any) -> str | None:
+    if not isinstance(ts, str):
+        return None
+    ts = ts.strip()
+    if not ts or ts.startswith("1970-01-01"):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.year <= 1971:
+        return None
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_gemini_bucket(group_name: str, bucket_id: str) -> bool:
+    return "gemini" in bucket_id.lower() or "gemini" in group_name.lower()
+
+
+def _window_sort_key(bucket_id: str, window_str: str) -> tuple[int, int, str]:
+    low_id = bucket_id.lower()
+    group_rank = 0 if "gemini" in low_id else 1 if ("3p" in low_id or "claude" in low_id or "gpt" in low_id) else 2
+    low_w = window_str.lower().strip()
+    win_rank = 0 if low_w in ("5h", "session") else 1 if low_w == "weekly" else 2 if low_w == "monthly" else 3
+    return (group_rank, win_rank, low_id)
+
+
+def groups_to_http_windows(
+    groups: list[dict[str, Any]],
+    *,
+    include_all: bool | None = None,
+) -> list[dict[str, Any]]:
+    show_all = include_all_models_default() if include_all is None else include_all
+    windows: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for group in groups:
+        gname = str(group.get("name", ""))
+        gshort = _short_group_name(gname)
+        for bucket in group.get("buckets", []):
+            raw_id = str(bucket.get("id") or f"{gshort}-{bucket.get('window', 'other')}").strip()
+            wid = re.sub(r"\s+", "-", raw_id)
+            if not wid or wid in seen_ids:
+                continue
+            if not show_all and not _is_gemini_bucket(gname, wid):
+                continue
+            seen_ids.add(wid)
+            rem = bucket.get("remaining_fraction")
+            if not isinstance(rem, (int, float)):
+                continue
+            used = round(max(0.0, min(100.0, (1.0 - float(rem)) * 100.0)), 1)
+            win_str = str(bucket.get("window", ""))
+            entry: dict[str, Any] = {
+                "id": wid,
+                "kind": _window_kind(win_str),
+                "label": f"{gshort} · {_window_suffix(win_str, str(bucket.get('name', '')))}",
+                "usedPercent": used,
+            }
+            reset_iso = _valid_reset_iso(bucket.get("reset_time"))
+            if reset_iso is not None:
+                entry["resetsAt"] = reset_iso
+            windows.append((_window_sort_key(wid, win_str), entry))
+    windows.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in windows]
+
+
+def compute_pooled_buckets(
+    results: list[dict[str, Any]],
+    *,
+    include_all: bool | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate matching buckets across all healthy accounts (only when 2+ accounts exist)."""
+    show_all = include_all_models_default() if include_all is None else include_all
+    ok_results = [item for item in results if item.get("ok")]
+    if len(ok_results) < 2:
+        return []
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in ok_results:
+        for group in item.get("groups", []):
+            gname = str(group.get("name", ""))
+            gshort = _short_group_name(gname)
+            for bucket in group.get("buckets", []):
+                raw_id = str(bucket.get("id") or f"{gshort}-{bucket.get('window', 'other')}").strip()
+                wid = re.sub(r"\s+", "-", raw_id)
+                if not show_all and not _is_gemini_bucket(gname, wid):
+                    continue
+                rem = bucket.get("remaining_fraction")
+                if not wid or not isinstance(rem, (int, float)):
+                    continue
+                rem_clamped = max(0.0, min(1.0, float(rem)))
+                win_str = str(bucket.get("window", ""))
+                reset_iso = _valid_reset_iso(bucket.get("reset_time"))
+                slot_entry = by_id.setdefault(
+                    wid,
+                    {
+                        "id": wid,
+                        "groupName": gname,
+                        "groupShort": gshort,
+                        "window": win_str,
+                        "fallbackName": str(bucket.get("name", "")),
+                        "members": [],
+                    },
+                )
+                slot_entry["members"].append(
+                    {
+                        "remainingFraction": rem_clamped,
+                        "usedPercent": (1.0 - rem_clamped) * 100.0,
+                        "resetIso": reset_iso,
+                        "resetTs": (
+                            datetime.fromisoformat(reset_iso.replace("Z", "+00:00")).timestamp()
+                            if reset_iso
+                            else None
+                        ),
+                    }
+                )
+
+    ref_now = time.time() if now_ts is None else now_ts
+    pooled: list[dict[str, Any]] = []
+    for wid, info in sorted(by_id.items(), key=lambda kv: _window_sort_key(kv[0], kv[1]["window"])):
+        members = info["members"]
+        count = len(members)
+        if count == 0:
+            continue
+        rem_sum = sum(m["remainingFraction"] for m in members)
+        avg_rem_frac = rem_sum / count
+        avg_used_pct = round(max(0.0, min(100.0, (1.0 - avg_rem_frac) * 100.0)), 1)
+
+        future_spent = [
+            m
+            for m in members
+            if m["resetTs"] is not None and m["resetTs"] > ref_now and m["usedPercent"] >= 0.5
+        ]
+        future_any = [
+            m for m in members if m["resetTs"] is not None and m["resetTs"] > ref_now
+        ]
+        reset_candidates = future_spent or future_any
+        nearest_iso: str | None = None
+        next_refill_pct = 0.0
+        if reset_candidates:
+            earliest = min(reset_candidates, key=lambda m: m["resetTs"])
+            nearest_iso = earliest["resetIso"]
+            earliest_ts = earliest["resetTs"]
+            # Group resets within 5 minutes of the earliest reset to show true wave refill.
+            wave_used_sum = sum(
+                m["usedPercent"]
+                for m in future_spent
+                if m["resetTs"] is not None and abs(m["resetTs"] - earliest_ts) <= 300
+            )
+            next_refill_pct = round(wave_used_sum / count, 1)
+
+        pooled.append(
+            {
+                "id": wid,
+                "groupName": info["groupName"],
+                "groupShort": info["groupShort"],
+                "window": info["window"],
+                "fallbackName": info["fallbackName"],
+                "count": count,
+                "remainingEquivalents": rem_sum,
+                "remainingFraction": avg_rem_frac,
+                "usedPercent": avg_used_pct,
+                "resetsAt": nearest_iso,
+                "nextRefillPercent": next_refill_pct,
+            }
+        )
+    return pooled
+
+
+def build_http_quota_response(
+    results: list[dict[str, Any]],
+    *,
+    include_all: bool | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    accounts: list[dict[str, Any]] = []
+    pooled_buckets = compute_pooled_buckets(results, include_all=include_all, now_ts=now_ts)
+    if pooled_buckets:
+        count = max(b["count"] for b in pooled_buckets)
+        pooled_windows: list[dict[str, Any]] = []
+        for b in pooled_buckets:
+            suffix = _window_suffix(b["window"], b["fallbackName"])
+            eq_str = f"{b['remainingEquivalents']:.2f}/{b['count']}"
+            refill = b["nextRefillPercent"]
+            extra = f"{eq_str}, +{round(refill)}% next" if refill >= 1.0 else eq_str
+            win_entry: dict[str, Any] = {
+                "id": f"pooled-{b['id']}",
+                "kind": _window_kind(b["window"]),
+                "label": f"{b['groupShort']} · {suffix} ({extra})",
+                "usedPercent": b["usedPercent"],
+            }
+            if b["resetsAt"] is not None:
+                win_entry["resetsAt"] = b["resetsAt"]
+            pooled_windows.append(win_entry)
+        accounts.append(
+            {
+                "id": "pooled-total",
+                "label": f"Pooled Total ({count} accounts)",
+                "windows": pooled_windows,
+            }
+        )
+
+    for item in results:
+        if not item.get("ok"):
+            continue
+        windows = groups_to_http_windows(item.get("groups", []), include_all=include_all)
+        if not windows:
+            continue
+        profile = item["profile"]
+        account: dict[str, Any] = {
+            "id": str(profile["id"]),
+            "label": str(profile["label"]),
+            "windows": windows,
+        }
+        provider_instance_id = profile.get("providerInstanceId")
+        if provider_instance_id:
+            account["providerInstanceId"] = str(provider_instance_id)
+        accounts.append(account)
+    return {"version": 1, "accounts": accounts}
+
+
+def query_profiles(
+    profiles: list[dict[str, Any]],
+    *,
+    skip_uninitialized: bool = False,
+    max_workers: int = 2,
+) -> list[dict[str, Any]]:
+    def _one(profile: dict[str, Any]) -> dict[str, Any]:
+        if skip_uninitialized and not has_profile_dir(profile):
+            return {
+                "profile": profile,
+                "ok": False,
+                "error": "unauthenticated",
+                "message": "Not signed in (profile folder empty)",
+            }
+        res = run_agy_usage(profile.get("home"))
+        res["profile"] = profile
+        return res
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, min(max_workers, len(profiles) or 1))
+    ) as pool:
+        return list(pool.map(_one, profiles))
+
+
+def save_cache(results: list[dict[str, Any]]) -> dict[str, Any]:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updatedAt": time.time(),
+        "updatedAtIso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "results": results,
+        "httpResponse": build_http_quota_response(results),
+    }
+    tmp = CACHE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(CACHE_FILE)
+    return payload
+
+
+def load_cache() -> dict[str, Any] | None:
+    if not CACHE_FILE.exists():
+        return None
+    try:
+        return json.loads(CACHE_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def fmt_reset(ts: str | None) -> str:
+    iso = _valid_reset_iso(ts)
+    if not iso:
+        return "—"
+    dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    now = datetime.now(timezone.utc)
+    local_tz = datetime.now().astimezone().tzinfo
+    local_str = dt.astimezone(local_tz).strftime("%Y-%m-%d %H:%M %Z")
+    delta = int((dt - now).total_seconds())
+    if delta <= 0:
+        return f"{local_str} (now)"
+    days, rem = divmod(delta, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if not days and mins:
+        parts.append(f"{mins}m")
+    return f"{local_str} (in {' '.join(parts) or '<1m'})"
+
+
+def bar(frac: float, width: int = 16) -> str:
+    frac = max(0.0, min(1.0, float(frac)))
+    filled = round(frac * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def print_pooled_table(results: list[dict[str, Any]], *, include_all: bool | None = None) -> None:
+    pooled = compute_pooled_buckets(results, include_all=include_all)
+    if not pooled:
+        return
+    count = max(b["count"] for b in pooled)
+    print(f"\nPooled Summary ({count} accounts)")
+    print("=" * 92)
+    print(f"{'Model Group':<22} {'Window':<8} {'Remaining':<24} {'Equiv':<10} {'Nearest Reset'}")
+    print("=" * 92)
+    last_group = ""
+    for b in pooled:
+        gname = b["groupShort"]
+        shown_group = gname if gname != last_group else ""
+        last_group = gname
+        window = b["window"] or b["fallbackName"]
+        frac = b["remainingFraction"]
+        pct = frac * 100.0
+        rem_str = f"{bar(frac)} {pct:5.1f}%"
+        eq_str = f"{b['remainingEquivalents']:.2f}/{b['count']}"
+        reset_str = fmt_reset(b["resetsAt"])
+        if b["nextRefillPercent"] >= 0.5 and reset_str != "—":
+            reset_str = f"{reset_str} (+{b['nextRefillPercent']:.1f}%)"
+        print(f"{shown_group:<22} {window:<8} {rem_str:<24} {eq_str:<10} {reset_str}")
+    print("=" * 92)
+
+
+def print_result_table(
+    label: str,
+    result: dict[str, Any],
+    slot: int | None = None,
+    *,
+    include_all: bool | None = None,
+) -> None:
+    show_all = include_all_models_default() if include_all is None else include_all
+    header = f"[{slot}] {label}" if slot is not None else label
+    if not result.get("ok"):
+        err = result.get("error", "error")
+        msg = result.get("message", "Unknown error")
+        hint = f"  -> run: agy-quota login {slot}" if err == "unauthenticated" and slot is not None else ""
+        print(f"\n{header}: {msg}{hint}")
+        return
+
+    checked = result.get("checkedAt", "")
+    print(f"\n{header}" + (f"  (checked {checked})" if checked else ""))
+    print("-" * 78)
+    print(f"{'Model Group':<23} {'Window':<8} {'Remaining':<24} {'Resets'}")
+    print("-" * 78)
+    rows: list[tuple[tuple[int, int, str], str, str, float, str | None]] = []
+    for group in result.get("groups", []):
+        gname = str(group.get("name", ""))
+        for bucket in group.get("buckets", []):
+            wid = str(bucket.get("id") or "")
+            if not show_all and not _is_gemini_bucket(gname, wid):
+                continue
+            window = str(bucket.get("window", bucket.get("name", "")))
+            frac = float(bucket.get("remaining_fraction", 0.0))
+            rows.append((_window_sort_key(wid or gname, window), gname, window, frac, bucket.get("reset_time")))
+    rows.sort(key=lambda r: r[0])
+    last_group = ""
+    for _, gname, window, frac, reset_time in rows:
+        shown_group = gname if gname != last_group else ""
+        last_group = gname
+        pct = frac * 100.0
+        reset_str = fmt_reset(reset_time)
+        rem_str = f"{bar(frac)} {pct:5.1f}%"
+        print(f"{shown_group:<23} {window:<8} {rem_str:<24} {reset_str}")
+    print("-" * 78)
+
+
+def notify_server_refresh(force: bool = True) -> bool:
+    url = f"{DEFAULT_SERVER_URL.rstrip('/')}/refresh" + ("?force=1" if force else "")
+    req = urllib.request.Request(url, method="POST", data=b"")
+    token = os.environ.get("AGY_QUOTA_TOKEN", "").strip()
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def fetch_server_health() -> dict[str, Any] | None:
+    url = f"{DEFAULT_SERVER_URL.rstrip('/')}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def find_profile(profiles: list[dict[str, Any]], selector: str) -> dict[str, Any] | None:
+    sel = selector.strip()
+    for p in profiles:
+        if str(p.get("slot")) == sel or p.get("id") == sel or p.get("providerInstanceId") == sel:
+            return p
+    return None
+
+
+def cmd_login(profiles: list[dict[str, Any]], selector: str) -> int:
+    profile = find_profile(profiles, selector)
+    if not profile:
+        print(f"Unknown profile '{selector}'. Check {PROFILES_FILE}.", file=sys.stderr)
+        return 1
+    expanded = expand_profile_home(profile.get("home"))
+    if expanded is not None:
+        home = Path(expanded)
+        home.mkdir(parents=True, exist_ok=True)
+        try:
+            home.chmod(0o700)
+        except OSError:
+            pass
+        print(f"Signing into [{profile['slot']}] {profile['label']} ({profile.get('providerInstanceId') or profile['id']})")
+        print(f"Isolated profile HOME: {home}")
+    else:
+        print(f"Signing into [{profile['slot']}] {profile['label']} (default agy CLI login)")
+    print("Follow the Google OAuth URL below and paste the authorization code when prompted.\n")
+    env = build_agy_env(expanded)
+    proc = subprocess.run([AGY_BIN, "-p", "/usage"], env=env)
+    if proc.returncode != 0:
+        return proc.returncode
+
+    print("\nVerifying profile & updating cache...")
+    res = run_agy_usage(expanded)
+    res["profile"] = profile
+    print_result_table(profile["label"], res, profile["slot"])
+
+    existing = load_cache()
+    by_id: dict[str, dict[str, Any]] = {}
+    if existing:
+        for item in existing.get("results", []):
+            pid = item.get("profile", {}).get("id")
+            if pid:
+                by_id[pid] = item
+    by_id[profile["id"]] = res
+    merged = [
+        by_id.get(
+            p["id"],
+            {"profile": p, "ok": False, "error": "unauthenticated", "message": "Not signed in"},
+        )
+        for p in profiles
+    ]
+    save_cache(merged)
+    if notify_server_refresh(force=True):
+        print(f"\nNotified local quota server ({DEFAULT_SERVER_URL}) to refresh.")
+    return 0
+
+
+def cmd_logout(profiles: list[dict[str, Any]], selector: str) -> int:
+    profile = find_profile(profiles, selector)
+    if not profile:
+        print(f"Unknown profile '{selector}'. Check {PROFILES_FILE}.", file=sys.stderr)
+        return 1
+    expanded = expand_profile_home(profile.get("home"))
+    if expanded is None:
+        print("This profile uses your default `agy` CLI login. Run `agy` and use `/logout` instead.", file=sys.stderr)
+        return 1
+    home = Path(expanded)
+    if home.exists():
+        shutil.rmtree(home)
+        print(f"Removed isolated profile directory {home}")
+    else:
+        print(f"Profile [{profile['slot']}] {profile['label']} is already empty.")
+    notify_server_refresh(force=True)
+    return 0
+
+
+def cmd_status(profiles: list[dict[str, Any]]) -> int:
+    cache = load_cache()
+    cached_by_id = {
+        item.get("profile", {}).get("id"): item
+        for item in (cache.get("results", []) if cache else [])
+    }
+    print(f"Profiles config : {PROFILES_FILE}")
+    print(f"Models filter   : {'all' if include_all_models_default() else 'gemini'}")
+    print(f"Cache file      : {CACHE_FILE}" + (f" (updated {cache.get('updatedAtIso')})" if cache else " (none)"))
+    health = fetch_server_health()
+    if health:
+        age = health.get("cacheAgeSeconds")
+        age_str = f"{age}s" if age is not None else "none"
+        print(
+            f"HTTP server     : UP at {DEFAULT_SERVER_URL}/usage "
+            f"(accounts={health.get('accountCount')}, cacheAge={age_str}, ttl={health.get('ttlSeconds')}s)"
+        )
+    else:
+        print(f"HTTP server     : DOWN ({DEFAULT_SERVER_URL})")
+    print()
+    print(f"{'Slot':<6} {'Label':<16} {'T3 providerInstanceId':<28} {'Profile':<14} {'Last Check'}")
+    print("-" * 86)
+    for p in profiles:
+        init = "default" if expand_profile_home(p.get("home")) is None else ("signed-in?" if has_profile_dir(p) else "not signed in")
+        c = cached_by_id.get(p["id"])
+        if c:
+            if c.get("ok"):
+                init = "signed in"
+                last = f"OK ({c.get('checkedAt', '')})"
+            else:
+                if c.get("error") == "unauthenticated":
+                    init = "not signed in"
+                last = c.get("message", c.get("error", "error"))
+        else:
+            last = "never checked"
+        print(f"{p['slot']:<6} {p['label']:<16} {str(p.get('providerInstanceId') or ''):<28} {init:<14} {last}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    profiles = ensure_profiles_config()
+
+    if argv and argv[0] in ("login", "logout", "status", "refresh"):
+        sub = argv[0]
+        if sub == "login":
+            if len(argv) < 2:
+                print("Usage: agy-quota login <slot>", file=sys.stderr)
+                return 1
+            return cmd_login(profiles, argv[1])
+        if sub == "logout":
+            if len(argv) < 2:
+                print("Usage: agy-quota logout <slot>", file=sys.stderr)
+                return 1
+            return cmd_logout(profiles, argv[1])
+        if sub == "status":
+            return cmd_status(profiles)
+        if sub == "refresh":
+            print("Refreshing all signed-in profiles...")
+            results = query_profiles(profiles, skip_uninitialized=True)
+            save_cache(results)
+            notify_server_refresh(force=True)
+            print_pooled_table(results)
+            for item in results:
+                p = item["profile"]
+                print_result_table(p["label"], item, p["slot"])
+            return 0
+
+    parser = argparse.ArgumentParser(
+        prog="agy-quota",
+        description="Check Antigravity model quotas via unmodified `agy -p /usage` (0 tokens consumed).",
+    )
+    parser.add_argument(
+        "slot",
+        nargs="?",
+        help="Optional profile slot or providerInstanceId. Omit to show all configured profiles.",
+    )
+    parser.add_argument("--fresh", action="store_true", help="Bypass cache and query `agy -p /usage` live.")
+    parser.add_argument("--json", action="store_true", help="Output T3 Code HttpQuotaResponse JSON (version 1).")
+    parser.add_argument("--all", action="store_true", dest="include_all", help="Include Claude/GPT buckets alongside Gemini.")
+    parser.add_argument("--credits", action="store_true", help="Also check AI credits (`agy -p /credits`).")
+    parser.add_argument("--default", action="store_true", help="Check the default standalone `agy` CLI login.")
+    args = parser.parse_args(argv)
+    include_all = True if args.include_all else None
+
+    if args.default:
+        res = run_agy_usage(None)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        print_result_table("Default agy CLI login", res, include_all=include_all)
+        if args.credits:
+            print()
+            subprocess.run([AGY_BIN, "-p", "/credits"], env=build_agy_env(None))
+        return 0 if res.get("ok") else 1
+
+    if args.slot:
+        profile = find_profile(profiles, args.slot)
+        if not profile:
+            print(
+                f"Unknown profile '{args.slot}'. Check {PROFILES_FILE}, or run: agy-quota login|logout|status|refresh",
+                file=sys.stderr,
+            )
+            return 1
+        res = run_agy_usage(profile.get("home"))
+        res["profile"] = profile
+        if args.json:
+            print(json.dumps(build_http_quota_response([res], include_all=include_all), indent=2))
+            return 0 if res.get("ok") else 1
+        print_result_table(profile["label"], res, profile["slot"], include_all=include_all)
+        if args.credits and res.get("ok"):
+            print()
+            subprocess.run([AGY_BIN, "-p", "/credits"], env=build_agy_env(profile.get("home")))
+        return 0 if res.get("ok") else 1
+
+    cache = None if args.fresh else load_cache()
+    use_cache = (
+        cache is not None
+        and (time.time() - float(cache.get("updatedAt", 0))) < DEFAULT_TTL_SECONDS
+        and isinstance(cache.get("results"), list)
+    )
+    if use_cache:
+        results = cache["results"]
+    else:
+        results = query_profiles(profiles, skip_uninitialized=True)
+        save_cache(results)
+
+    if args.json:
+        print(json.dumps(build_http_quota_response(results, include_all=include_all), indent=2))
+        return 0
+
+    any_ok = False
+    print_pooled_table(results, include_all=include_all)
+    for item in results:
+        p = item["profile"]
+        if item.get("ok"):
+            any_ok = True
+        print_result_table(p["label"], item, p["slot"], include_all=include_all)
+
+    if not any_ok:
+        print("\nNo configured profiles are signed in yet. Sign in with:")
+        for p in profiles:
+            print(f"  agy-quota login {p['slot']}   # {p['label']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

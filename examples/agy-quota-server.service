@@ -1,0 +1,15 @@
+[Unit]
+Description=Antigravity Local HTTP Quota Source for T3 Code
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__HOME__/.local/bin/agy-quota-server
+Environment=AGY_QUOTA_PORT=41789
+Environment=AGY_QUOTA_TTL_SECONDS=600
+Environment=PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
